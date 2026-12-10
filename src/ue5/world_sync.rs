@@ -29,6 +29,7 @@ pub struct WorldSyncApi {
     pub fn_get_active_montage: Option<ReflectedFunction>,
     pub fn_montage_play: Option<ReflectedFunction>,
     pub montage_cache: HashMap<String, usize>,
+    pub actor_cache: HashMap<String, usize>,
     pub interaction_funcs: HashSet<usize>,
     pub interaction_func_names: HashMap<usize, String>,
 }
@@ -110,16 +111,26 @@ impl WorldSyncApi {
 
     pub unsafe fn preindex_montages(&mut self, addrs: &EngineAddresses) {
         self.montage_cache.clear();
+        self.actor_cache.clear();
         for_each_object(addrs, |_, obj| {
+            let name = object_name(addrs.gnames, obj);
+            if name.is_empty() || name.starts_with("Default__") {
+                return;
+            }
+            if name.starts_with("BP_") || name.starts_with("bp_") {
+                self.actor_cache.insert(name, obj as usize);
+                return;
+            }
             let cls = crate::ue5::types::object_class_name(addrs.gnames, obj);
             if cls == "AnimMontage" {
-                let name = object_name(addrs.gnames, obj);
-                if !name.is_empty() {
-                    self.montage_cache.insert(name, obj as usize);
-                }
+                self.montage_cache.insert(name, obj as usize);
             }
         });
-        log::info(&format!("Pre-indexed {} AnimMontage assets", self.montage_cache.len()));
+        log::info(&format!(
+            "Pre-indexed {} AnimMontage assets and {} BP actors",
+            self.montage_cache.len(),
+            self.actor_cache.len()
+        ));
     }
 
     pub unsafe fn resolve(addrs: &EngineAddresses) -> Self {
@@ -134,6 +145,7 @@ impl WorldSyncApi {
             fn_get_active_montage: None,
             fn_montage_play: None,
             montage_cache: HashMap::new(),
+            actor_cache: HashMap::new(),
             interaction_funcs: HashSet::new(),
             interaction_func_names: HashMap::new(),
         };
@@ -392,21 +404,19 @@ impl WorldSyncApi {
         addrs: &EngineAddresses,
         actor_name: &str,
         func_name: &str,
-        instigator: usize,
+        _instigator: usize,
     ) {
-        if actor_name.is_empty() || func_name.is_empty() {
+        if actor_name.is_empty() || func_name.is_empty() || actor_name.starts_with("Default__") {
             return;
         }
-        let mut target_actor = 0usize;
-        for_each_object(addrs, |_, obj| {
-            if target_actor == 0 && object_name(addrs.gnames, obj) == actor_name {
-                // Skip Default__ CDOs
-                if !actor_name.starts_with("Default__") {
-                    target_actor = obj as usize;
-                }
-            }
-        });
-        if target_actor == 0 || !is_readable(target_actor, 0x28) {
+        // O(1) lookup from pre-indexed BP actor cache (never scan 97k objects on Game Thread!)
+        let Some(&target_actor) = self.actor_cache.get(actor_name) else {
+            return;
+        };
+        if target_actor == 0
+            || !is_readable(target_actor, 0x28)
+            || object_name(addrs.gnames, target_actor as *const UObject) != actor_name
+        {
             return;
         }
         // Walk actor's UClass -> SuperStruct chain to find the matching UFunction

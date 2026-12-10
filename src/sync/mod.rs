@@ -207,7 +207,7 @@ pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, _params: *mu
         return;
     }
 
-    if HAS_SESSION.load(Ordering::Relaxed) {
+    if HAS_SESSION.load(Ordering::Relaxed) && LOCAL_PAWN_PTR.load(Ordering::Relaxed) != 0 {
         let fidx = (*(func as *const UObject)).name_private.comparison_index;
         let matched_name: Option<&'static str> = if fidx != 0 {
             if fidx == FN_IDX_SIGNAL_ON.load(Ordering::Relaxed) {
@@ -235,7 +235,8 @@ pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, _params: *mu
                         || aname.starts_with("Default__")
                         || aname.starts_with("BP_Companion_POI")
                         || aname.starts_with("BP_Street_Lamp")
-                        || aname.starts_with("BP_SignalTrigger_Music")
+                        || aname.starts_with("BP_SignalTrigger")
+                        || aname.starts_with("BP_Lamp_Spot_Light")
                         || aname.starts_with("BP_CrowdShadow");
                     if !skip {
                         log::info(&format!("Syncing world signal: {}.{}()", aname, fname));

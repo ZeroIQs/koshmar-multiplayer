@@ -12,7 +12,15 @@ Uses Steam's built-in P2P networking (Valve SDR) so you don't need port forwardi
 
 To uninstall, delete `version.dll`. None of the original game files are modified.
 
-> **Windows 11 note:** If Steam shows error `0x11C7` ("An Application Control policy has blocked this file"), Windows Smart App Control is blocking the unsigned DLL. Right-click `version.dll` -> Properties -> check **Unblock**. If it still blocks the file, Smart App Control in Windows Security has to be turned off to load unsigned mods.
+> **Windows 11 error `0x11C7` ("An Application Control policy has blocked this file"):**
+> Windows 11 Smart App Control blocks unsigned mod DLLs downloaded from the internet.
+> 1. First try right-clicking `version.dll` -> **Properties** -> check **Unblock** -> **Apply**.
+> 2. If it still won't launch, turn off Smart App Control:
+>    - Press the **Windows key** and open **Windows Security**.
+>    - Click **App & browser control**.
+>    - Click **Smart App Control settings**.
+>    - Select **Off** (note: Windows warns you can't turn Smart App Control back on without resetting Windows).
+>    - Launch the game again from Steam.
 
 ## How to play together
 

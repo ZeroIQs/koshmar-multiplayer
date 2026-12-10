@@ -408,16 +408,13 @@ pub fn game_thread_tick() {
             recv_enemy_damage = std::mem::take(&mut sess.pending_enemy_damage);
         }
 
-        // 1. Auto-follow Host map transitions ONLY when already in-game (never skip MainMenu save/ability init!)
+        // Never auto-call OpenLevel during loading screens (it interrupts Koshmar's save & sublevel streaming).
         if let Some(target_map) = pending_level {
-            if !target_map.is_empty()
-                && !target_map.contains("MainMenu")
-                && !current_map.contains("MainMenu")
-                && target_map != current_map
-                && world != 0
-            {
-                st.world_sync.open_level(world, &target_map);
-                return;
+            if !target_map.is_empty() && !target_map.contains("MainMenu") && target_map != current_map {
+                crate::ui::notify(&format!(
+                    "Host is in '{}' (you are in '{}'). Load into the same map normally so your save & abilities work!",
+                    target_map, current_map
+                ));
             }
         }
 

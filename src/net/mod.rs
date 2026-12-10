@@ -254,12 +254,17 @@ impl NetSession {
                         if first_time {
                             if map_name.contains("MainMenu") || map_name.is_empty() {
                                 crate::ui::notify(&format!(
-                                    "Connected to Host (You are Peer {})! Waiting for Host to load into a level...",
+                                    "Connected to Host (You are Peer {})! Both of you click Continue / New Game to load in.",
                                     peer_id
+                                ));
+                            } else if current_map.contains("MainMenu") {
+                                crate::ui::notify(&format!(
+                                    "Connected to Host (You are Peer {} | Host is in '{}')! Click Continue or New Game in the menu so your abilities load properly, then press F5 ('tp')!",
+                                    peer_id, map_name
                                 ));
                             } else if map_name != current_map {
                                 crate::ui::notify(&format!(
-                                    "Connected to Host (You are Peer {})! Auto-loading Host's map '{}' — press F5 (or type 'tp') once loaded!",
+                                    "Connected to Host (You are Peer {})! Switching to Host's map '{}' — press F5 (or type 'tp') once loaded!",
                                     peer_id, map_name
                                 ));
                             } else {

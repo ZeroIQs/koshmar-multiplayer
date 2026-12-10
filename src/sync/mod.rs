@@ -351,10 +351,11 @@ pub fn game_thread_tick() {
             recv_enemy_damage = std::mem::take(&mut sess.pending_enemy_damage);
         }
 
-        // 1. Auto-follow Host map transitions (even straight out of MainMenu!)
+        // 1. Auto-follow Host map transitions ONLY when already in-game (never skip MainMenu save/ability init!)
         if let Some(target_map) = pending_level {
             if !target_map.is_empty()
                 && !target_map.contains("MainMenu")
+                && !current_map.contains("MainMenu")
                 && target_map != current_map
                 && world != 0
             {

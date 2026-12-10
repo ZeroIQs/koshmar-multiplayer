@@ -67,7 +67,31 @@ fn is_syncable_interaction_name(name: &str) -> bool {
     )
 }
 
+pub struct SignalFNames {
+    pub signal_on: u32,
+    pub signal_off: u32,
+    pub on_signal_on: u32,
+    pub on: u32,
+    pub on_winning_cond: u32,
+}
+
 impl WorldSyncApi {
+    pub unsafe fn resolve_signal_fnames(&self) -> SignalFNames {
+        let idx = |s: &str| self.string_to_fname(s).map(|f| f.comparison_index).unwrap_or(0);
+        let sf = SignalFNames {
+            signal_on: idx("SignalOn"),
+            signal_off: idx("SignalOff"),
+            on_signal_on: idx("OnSignalOn"),
+            on: idx("On"),
+            on_winning_cond: idx("OnWinningConditionMet"),
+        };
+        log::info(&format!(
+            "Resolved lock-free signal FNames: SignalOn={} SignalOff={} OnSignalOn={} On={} WinCond={}",
+            sf.signal_on, sf.signal_off, sf.on_signal_on, sf.on, sf.on_winning_cond
+        ));
+        sf
+    }
+
     pub unsafe fn resolve(addrs: &EngineAddresses) -> Self {
         let mut api = Self {
             gameplay_statics_cdo: std::ptr::null_mut(),

@@ -5,11 +5,11 @@ use crate::ue5::gameplay::{
     get_current_world, get_local_player_pawn, get_world_name, read_actor_state, GameplayApi,
 };
 use crate::ue5::scanner::EngineAddresses;
-use crate::ue5::types::{is_readable, object_name, UObject};
+use crate::ue5::types::{object_name, UObject};
 use crate::ue5::world_sync::WorldSyncApi;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -50,6 +50,11 @@ static LOCAL_PAWN_PTR: AtomicUsize = AtomicUsize::new(0);
 static PLAY_MONTAGE_FN_PTR: AtomicUsize = AtomicUsize::new(0);
 static HAS_SESSION: AtomicBool = AtomicBool::new(false);
 static TRACE_EVENTS: AtomicBool = AtomicBool::new(false);
+static FN_IDX_SIGNAL_ON: AtomicU32 = AtomicU32::new(0);
+static FN_IDX_SIGNAL_OFF: AtomicU32 = AtomicU32::new(0);
+static FN_IDX_ON_SIGNAL_ON: AtomicU32 = AtomicU32::new(0);
+static FN_IDX_ON: AtomicU32 = AtomicU32::new(0);
+static FN_IDX_WIN_COND: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_trace(enabled: bool) {
     TRACE_EVENTS.store(enabled, Ordering::SeqCst);
@@ -63,6 +68,12 @@ pub fn init(
     enemy_sync: EnemySyncApi,
 ) {
     PLAY_MONTAGE_FN_PTR.store(world_sync.fn_play_montage_ptr, Ordering::Release);
+    let sf = unsafe { world_sync.resolve_signal_fnames() };
+    FN_IDX_SIGNAL_ON.store(sf.signal_on, Ordering::Release);
+    FN_IDX_SIGNAL_OFF.store(sf.signal_off, Ordering::Release);
+    FN_IDX_ON_SIGNAL_ON.store(sf.on_signal_on, Ordering::Release);
+    FN_IDX_ON.store(sf.on, Ordering::Release);
+    FN_IDX_WIN_COND.store(sf.on_winning_cond, Ordering::Release);
     let now = Instant::now();
     let _ = STATE.set(Mutex::new(SyncState {
         addrs,
@@ -182,9 +193,49 @@ pub fn status_string() -> String {
 }
 
 /// Fast ProcessEvent observer on the UE5 Game Thread.
-/// Zero mutex locks during normal play so FPS stays at 100% vanilla speed.
+/// Lock-free FName comparison_index check (<2ns) for Koshmar's 5 world signal events.
 pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, _params: *mut c_void) {
-    if !TRACE_EVENTS.load(Ordering::Relaxed) || obj.is_null() || func.is_null() {
+    if obj.is_null() || func.is_null() {
+        return;
+    }
+
+    if HAS_SESSION.load(Ordering::Relaxed) {
+        let fidx = (*(func as *const UObject)).name_private.comparison_index;
+        let matched_name: Option<&'static str> = if fidx != 0 {
+            if fidx == FN_IDX_SIGNAL_ON.load(Ordering::Relaxed) {
+                Some("SignalOn")
+            } else if fidx == FN_IDX_SIGNAL_OFF.load(Ordering::Relaxed) {
+                Some("SignalOff")
+            } else if fidx == FN_IDX_ON_SIGNAL_ON.load(Ordering::Relaxed) {
+                Some("OnSignalOn")
+            } else if fidx == FN_IDX_ON.load(Ordering::Relaxed) {
+                Some("On")
+            } else if fidx == FN_IDX_WIN_COND.load(Ordering::Relaxed) {
+                Some("OnWinningConditionMet")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(fname) = matched_name {
+            if let Some(m) = STATE.get() {
+                if let Ok(mut st) = m.try_lock() {
+                    let aname = object_name(st.addrs.gnames, obj as *const UObject);
+                    let skip = aname.is_empty()
+                        || aname.starts_with("Default__")
+                        || aname.starts_with("BP_Companion_POI");
+                    if !skip {
+                        log::info(&format!("Syncing world signal: {}.{}()", aname, fname));
+                        st.out_interactions.push((aname, fname.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    if !TRACE_EVENTS.load(Ordering::Relaxed) {
         return;
     }
 

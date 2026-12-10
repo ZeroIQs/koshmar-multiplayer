@@ -64,16 +64,11 @@ pub fn set_trace(enabled: bool) {
 pub fn init(
     addrs: EngineAddresses,
     api: GameplayApi,
-    world_sync: WorldSyncApi,
+    mut world_sync: WorldSyncApi,
     enemy_sync: EnemySyncApi,
 ) {
     PLAY_MONTAGE_FN_PTR.store(world_sync.fn_play_montage_ptr, Ordering::Release);
-    let sf = unsafe { world_sync.resolve_signal_fnames() };
-    FN_IDX_SIGNAL_ON.store(sf.signal_on, Ordering::Release);
-    FN_IDX_SIGNAL_OFF.store(sf.signal_off, Ordering::Release);
-    FN_IDX_ON_SIGNAL_ON.store(sf.on_signal_on, Ordering::Release);
-    FN_IDX_ON.store(sf.on, Ordering::Release);
-    FN_IDX_WIN_COND.store(sf.on_winning_cond, Ordering::Release);
+    unsafe { world_sync.preindex_montages(&addrs) };
     let now = Instant::now();
     let _ = STATE.set(Mutex::new(SyncState {
         addrs,
@@ -96,6 +91,19 @@ pub fn init(
         out_interactions: Vec::new(),
         out_enemy_damage: Vec::new(),
     }));
+}
+
+pub fn init_signal_fnames() {
+    if let Some(m) = STATE.get() {
+        if let Ok(st) = m.lock() {
+            let sf = unsafe { st.world_sync.resolve_signal_fnames(&st.addrs) };
+            FN_IDX_SIGNAL_ON.store(sf.signal_on, Ordering::Release);
+            FN_IDX_SIGNAL_OFF.store(sf.signal_off, Ordering::Release);
+            FN_IDX_ON_SIGNAL_ON.store(sf.on_signal_on, Ordering::Release);
+            FN_IDX_ON.store(sf.on, Ordering::Release);
+            FN_IDX_WIN_COND.store(sf.on_winning_cond, Ordering::Release);
+        }
+    }
 }
 
 pub fn push_command(cmd: SyncCommand) {
@@ -453,8 +461,13 @@ pub fn game_thread_tick() {
         for (peer_id, pos, rot, vel, mode) in updates {
             let (puppet, is_new) = if let Some(&actor) = st.puppets.get(&peer_id) {
                 (actor, false)
-            } else if let Some(spawned) = st.api.spawn_actor_of_class(world, local_class, pos, rot) {
+            } else if let Some(spawned) =
+                st.api.spawn_clean_puppet(world, local_pawn, local_class, pos, rot)
+            {
                 st.puppets.insert(peer_id, spawned);
+                // Re-index montages once when the first puppet spawns in a new level (fast, <2ms)
+                let addrs_ptr = &st.addrs as *const EngineAddresses;
+                st.world_sync.preindex_montages(&*addrs_ptr);
                 crate::ui::notify(&format!(
                     "Player {} spawned in your world! Press F5 (or type 'tp') to teleport to them.",
                     peer_id

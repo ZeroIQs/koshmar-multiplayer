@@ -56,6 +56,7 @@ fn worker_main() {
     ue5::process_event::set_event_observer(sync::on_process_event);
 
     if unsafe { ue5::process_event::install_hook(module_base, sync::game_thread_tick) } {
+        sync::init_signal_fnames();
         let cfg = ui::load_or_create_config();
         ui::apply_auto_mode(&cfg);
         ui::run_hotkey_loop(cfg);

@@ -76,20 +76,50 @@ pub struct SignalFNames {
 }
 
 impl WorldSyncApi {
-    pub unsafe fn resolve_signal_fnames(&self) -> SignalFNames {
+    pub unsafe fn resolve_signal_fnames(&self, addrs: &EngineAddresses) -> SignalFNames {
+        // Scan GNames directly or use Conv_StringToName after ProcessEvent trampoline is ready
         let idx = |s: &str| self.string_to_fname(s).map(|f| f.comparison_index).unwrap_or(0);
-        let sf = SignalFNames {
+        let mut sf = SignalFNames {
             signal_on: idx("SignalOn"),
             signal_off: idx("SignalOff"),
             on_signal_on: idx("OnSignalOn"),
             on: idx("On"),
             on_winning_cond: idx("OnWinningConditionMet"),
         };
+        // Fallback: if any index is 0, scan existing UFunction objects in GUObjectArray
+        if sf.signal_on == 0 || sf.on == 0 || sf.on_signal_on == 0 {
+            for_each_object(addrs, |_, obj| {
+                let name = object_name(addrs.gnames, obj);
+                let ci = (*obj).name_private.comparison_index;
+                match name.as_str() {
+                    "SignalOn" if sf.signal_on == 0 => sf.signal_on = ci,
+                    "SignalOff" if sf.signal_off == 0 => sf.signal_off = ci,
+                    "OnSignalOn" if sf.on_signal_on == 0 => sf.on_signal_on = ci,
+                    "On" if sf.on == 0 => sf.on = ci,
+                    "OnWinningConditionMet" if sf.on_winning_cond == 0 => sf.on_winning_cond = ci,
+                    _ => {}
+                }
+            });
+        }
         log::info(&format!(
             "Resolved lock-free signal FNames: SignalOn={} SignalOff={} OnSignalOn={} On={} WinCond={}",
             sf.signal_on, sf.signal_off, sf.on_signal_on, sf.on, sf.on_winning_cond
         ));
         sf
+    }
+
+    pub unsafe fn preindex_montages(&mut self, addrs: &EngineAddresses) {
+        self.montage_cache.clear();
+        for_each_object(addrs, |_, obj| {
+            let cls = crate::ue5::types::object_class_name(addrs.gnames, obj);
+            if cls == "AnimMontage" {
+                let name = object_name(addrs.gnames, obj);
+                if !name.is_empty() {
+                    self.montage_cache.insert(name, obj as usize);
+                }
+            }
+        });
+        log::info(&format!("Pre-indexed {} AnimMontage assets", self.montage_cache.len()));
     }
 
     pub unsafe fn resolve(addrs: &EngineAddresses) -> Self {
@@ -310,35 +340,13 @@ impl WorldSyncApi {
         if actor == 0 || !is_readable(actor, 0x200) || montage_name.is_empty() {
             return;
         }
-        // Re-verify cached AnimMontage pointer in case GC moved or freed it
-        let mut montage_ptr = self.montage_cache.get(montage_name).copied().unwrap_or(0);
-        if montage_ptr != 0 {
-            let valid = is_readable(montage_ptr, 0x28)
-                && object_name(addrs.gnames, montage_ptr as *const UObject) == montage_name;
-            if !valid {
-                self.montage_cache.remove(montage_name);
-                montage_ptr = 0;
-            }
-        }
-        if montage_ptr == 0 {
-            let mut found = 0usize;
-            for_each_object(addrs, |_, obj| {
-                if found == 0
-                    && is_readable(obj as usize, 0x28)
-                    && object_name(addrs.gnames, obj) == montage_name
-                {
-                    let cls = crate::ue5::types::object_class_name(addrs.gnames, obj);
-                    if cls == "AnimMontage" {
-                        found = obj as usize;
-                    }
-                }
-            });
-            if found != 0 {
-                self.montage_cache.insert(montage_name.to_string(), found);
-                montage_ptr = found;
-            }
-        }
+        // O(1) lookup from pre-indexed montage cache (never scan 97k objects on Game Thread during combat!)
+        let montage_ptr = self.montage_cache.get(montage_name).copied().unwrap_or(0);
         if montage_ptr == 0 || !is_readable(montage_ptr, 0x28) {
+            return;
+        }
+        if object_name(addrs.gnames, montage_ptr as *const UObject) != montage_name {
+            self.montage_cache.remove(montage_name);
             return;
         }
 

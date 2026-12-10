@@ -15,6 +15,7 @@ const OFF_GI_LOCAL_PLAYERS: usize = 0x0038;
 const OFF_PLAYER_CONTROLLER: usize = 0x0030;
 const OFF_PC_ACK_PAWN: usize = 0x0350;
 const OFF_ACTOR_ROOT_COMP: usize = 0x01B8;
+const OFF_CHAR_MESH: usize = 0x0328;
 const OFF_CHAR_MOVEMENT: usize = 0x0330;
 const OFF_SCENE_REL_LOC: usize = 0x0148;
 const OFF_SCENE_REL_ROT: usize = 0x0160;
@@ -64,15 +65,20 @@ pub struct ReflectedFunction {
 
 pub struct GameplayApi {
     pub gameplay_statics_cdo: *mut c_void,
+    pub engine_character_class: usize,
     pub fn_begin_spawn: Option<ReflectedFunction>,
     pub fn_finish_spawn: Option<ReflectedFunction>,
     pub fn_set_loc_rot: Option<ReflectedFunction>,
     pub fn_destroy_actor: Option<ReflectedFunction>,
     pub fn_set_collision: Option<ReflectedFunction>,
     pub fn_set_comp_tick: Option<ReflectedFunction>,
+    pub fn_set_skinned_asset: Option<ReflectedFunction>,
+    pub fn_set_anim_class: Option<ReflectedFunction>,
     pub off_cmc_velocity: usize,
     pub off_cmc_accel: usize,
     pub off_cmc_movement_mode: usize,
+    pub off_mesh_skinned_asset: usize,
+    pub off_mesh_anim_class: usize,
 }
 
 unsafe impl Send for GameplayApi {}
@@ -141,15 +147,20 @@ impl GameplayApi {
     pub unsafe fn resolve(addrs: &EngineAddresses) -> Self {
         let mut api = Self {
             gameplay_statics_cdo: std::ptr::null_mut(),
+            engine_character_class: 0,
             fn_begin_spawn: None,
             fn_finish_spawn: None,
             fn_set_loc_rot: None,
             fn_destroy_actor: None,
             fn_set_collision: None,
             fn_set_comp_tick: None,
+            fn_set_skinned_asset: None,
+            fn_set_anim_class: None,
             off_cmc_velocity: 0,
             off_cmc_accel: 0,
             off_cmc_movement_mode: 0,
+            off_mesh_skinned_asset: 0,
+            off_mesh_anim_class: 0,
         };
 
         for_each_object(addrs, |_, obj| {
@@ -157,6 +168,38 @@ impl GameplayApi {
             match name.as_str() {
                 "Default__GameplayStatics" => {
                     api.gameplay_statics_cdo = obj as *mut c_void;
+                }
+                "Character" => {
+                    let full = object_full_name(addrs.gnames, obj);
+                    if full == "/Script/Engine.Character" {
+                        api.engine_character_class = obj as usize;
+                    }
+                }
+                "SkeletalMeshComponent" => {
+                    if api.off_mesh_skinned_asset == 0 {
+                        if let Some(o) = find_property_offset(addrs.gnames, obj as usize, "SkinnedAsset")
+                            .or_else(|| find_property_offset(addrs.gnames, obj as usize, "SkeletalMesh"))
+                        {
+                            api.off_mesh_skinned_asset = o;
+                        }
+                    }
+                    if api.off_mesh_anim_class == 0 {
+                        if let Some(o) = find_property_offset(addrs.gnames, obj as usize, "AnimClass") {
+                            api.off_mesh_anim_class = o;
+                        }
+                    }
+                }
+                "SetSkinnedAssetAndUpdate" => {
+                    let full = object_full_name(addrs.gnames, obj);
+                    if full.contains("SkinnedMeshComponent.") {
+                        api.fn_set_skinned_asset = Some(reflect_function(addrs.gnames, obj as usize));
+                    }
+                }
+                "SetAnimInstanceClass" => {
+                    let full = object_full_name(addrs.gnames, obj);
+                    if full.contains("SkeletalMeshComponent.") {
+                        api.fn_set_anim_class = Some(reflect_function(addrs.gnames, obj as usize));
+                    }
                 }
                 "CharacterMovementComponent" => {
                     if api.off_cmc_velocity == 0 {
@@ -216,18 +259,99 @@ impl GameplayApi {
         });
 
         log::info(&format!(
-            "GameplayApi resolved: CDO={:#x} BeginSpawn={} FinishSpawn={} SetLocRot={} Destroy={} SetCol={} SetTick={} CMC_Vel={:#x} CMC_Mode={:#x}",
-            api.gameplay_statics_cdo as usize,
-            api.fn_begin_spawn.is_some(),
-            api.fn_finish_spawn.is_some(),
-            api.fn_set_loc_rot.is_some(),
-            api.fn_destroy_actor.is_some(),
-            api.fn_set_collision.is_some(),
-            api.fn_set_comp_tick.is_some(),
+            "GameplayApi resolved: CharClass={:#x} SetMesh={} SetAnimCls={} MeshOff={:#x} AnimClsOff={:#x} CMC_Vel={:#x} CMC_Mode={:#x}",
+            api.engine_character_class,
+            api.fn_set_skinned_asset.is_some(),
+            api.fn_set_anim_class.is_some(),
+            api.off_mesh_skinned_asset,
+            api.off_mesh_anim_class,
             api.off_cmc_velocity,
             api.off_cmc_movement_mode,
         ));
         api
+    }
+
+    /// Spawns a clean /Script/Engine.Character puppet and copies the local player's mesh + AnimClass.
+    /// Avoids running BP_Player_Base_C::BeginPlay so the puppet never steals input, abilities, or HUD.
+    pub unsafe fn spawn_clean_puppet(
+        &self,
+        world: usize,
+        local_pawn: usize,
+        fallback_class: usize,
+        pos: [f64; 3],
+        rot: [f64; 3],
+    ) -> Option<usize> {
+        let can_copy_mesh = self.engine_character_class != 0
+            && self.fn_set_skinned_asset.is_some()
+            && self.off_mesh_skinned_asset != 0
+            && local_pawn != 0;
+        let spawn_class = if can_copy_mesh {
+            self.engine_character_class
+        } else {
+            fallback_class
+        };
+
+        let spawned = self.spawn_actor_of_class(world, spawn_class, pos, rot)?;
+
+        if can_copy_mesh {
+            if let (Some(src_mesh), Some(dst_mesh)) = (
+                read_ptr(local_pawn + OFF_CHAR_MESH),
+                read_ptr(spawned + OFF_CHAR_MESH),
+            ) {
+                if src_mesh != 0 && dst_mesh != 0 && is_readable(src_mesh, 0x600) && is_readable(dst_mesh, 0x600) {
+                    // Copy mesh relative offset & rotation (typically Z=-90, Yaw=-90 on UE Characters)
+                    if is_readable(src_mesh + OFF_SCENE_REL_ROT, 24) && is_readable(dst_mesh + OFF_SCENE_REL_ROT, 24) {
+                        let mloc = ((src_mesh + OFF_SCENE_REL_LOC) as *const FVector).read_unaligned();
+                        let mrot = ((src_mesh + OFF_SCENE_REL_ROT) as *const FRotator).read_unaligned();
+                        ((dst_mesh + OFF_SCENE_REL_LOC) as *mut FVector).write_unaligned(mloc);
+                        ((dst_mesh + OFF_SCENE_REL_ROT) as *mut FRotator).write_unaligned(mrot);
+                    }
+                    // Copy SkeletalMesh asset
+                    if let Some(asset) = read_ptr(src_mesh + self.off_mesh_skinned_asset) {
+                        if asset != 0 {
+                            if let Some(ref f_mesh) = self.fn_set_skinned_asset {
+                                let mut buf = vec![0u8; f_mesh.params_size + 16];
+                                if let Some(&o) = f_mesh.params.get("NewMesh") {
+                                    (buf.as_mut_ptr().add(o) as *mut usize).write_unaligned(asset);
+                                }
+                                if let Some(&o) = f_mesh.params.get("bReinitPose") {
+                                    buf[o] = 1u8;
+                                }
+                                process_event::set_replaying(true);
+                                process_event::call_original(
+                                    dst_mesh as *mut c_void,
+                                    f_mesh.ptr,
+                                    buf.as_mut_ptr() as *mut c_void,
+                                );
+                                process_event::set_replaying(false);
+                            }
+                        }
+                    }
+                    // Copy AnimBlueprint class so walk/run/jump/montage animations play identically
+                    if self.off_mesh_anim_class != 0 {
+                        if let Some(anim_cls) = read_ptr(src_mesh + self.off_mesh_anim_class) {
+                            if anim_cls != 0 {
+                                if let Some(ref f_anim) = self.fn_set_anim_class {
+                                    let mut buf = vec![0u8; f_anim.params_size + 16];
+                                    if let Some(&o) = f_anim.params.get("NewClass") {
+                                        (buf.as_mut_ptr().add(o) as *mut usize).write_unaligned(anim_cls);
+                                    }
+                                    process_event::set_replaying(true);
+                                    process_event::call_original(
+                                        dst_mesh as *mut c_void,
+                                        f_anim.ptr,
+                                        buf.as_mut_ptr() as *mut c_void,
+                                    );
+                                    process_event::set_replaying(false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(spawned)
     }
 
     pub unsafe fn spawn_actor_of_class(

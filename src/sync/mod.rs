@@ -233,7 +233,10 @@ pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, _params: *mu
                     let aname = object_name(st.addrs.gnames, obj as *const UObject);
                     let skip = aname.is_empty()
                         || aname.starts_with("Default__")
-                        || aname.starts_with("BP_Companion_POI");
+                        || aname.starts_with("BP_Companion_POI")
+                        || aname.starts_with("BP_Street_Lamp")
+                        || aname.starts_with("BP_SignalTrigger_Music")
+                        || aname.starts_with("BP_CrowdShadow");
                     if !skip {
                         log::info(&format!("Syncing world signal: {}.{}()", aname, fname));
                         st.out_interactions.push((aname, fname.to_string()));

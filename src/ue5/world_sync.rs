@@ -438,21 +438,11 @@ impl WorldSyncApi {
         }
 
         let rf = reflect_function(addrs.gnames, target_func);
-        let mut buf = vec![0u8; rf.params_size + 32];
-        if rf.params.len() == 1 && instigator != 0 {
-            if let Some((pname, &off)) = rf.params.iter().next() {
-                let lower = pname.to_lowercase();
-                if lower.contains("actor")
-                    || lower.contains("player")
-                    || lower.contains("char")
-                    || lower.contains("instigator")
-                    || lower.contains("interactor")
-                    || lower.contains("pawn")
-                {
-                    (buf.as_mut_ptr().add(off) as *mut usize).write_unaligned(instigator);
-                }
-            }
+        // Strictly only replay true zero-parameter functions so we never pass NULL to a required parameter
+        if !rf.params.is_empty() {
+            return;
         }
+        let mut buf = vec![0u8; rf.params_size + 32];
 
         log::info(&format!(
             "Replaying shared interaction {}.{}()",

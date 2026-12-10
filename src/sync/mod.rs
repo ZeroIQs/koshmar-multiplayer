@@ -55,6 +55,9 @@ static FN_IDX_SIGNAL_OFF: AtomicU32 = AtomicU32::new(0);
 static FN_IDX_ON_SIGNAL_ON: AtomicU32 = AtomicU32::new(0);
 static FN_IDX_ON: AtomicU32 = AtomicU32::new(0);
 static FN_IDX_WIN_COND: AtomicU32 = AtomicU32::new(0);
+static FN_IDX_RECV_ANY: AtomicU32 = AtomicU32::new(0);
+static FN_IDX_RECV_POINT: AtomicU32 = AtomicU32::new(0);
+static FN_IDX_ON_DEATH: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_trace(enabled: bool) {
     TRACE_EVENTS.store(enabled, Ordering::SeqCst);
@@ -68,6 +71,9 @@ pub fn init(
     enemy_sync: EnemySyncApi,
 ) {
     PLAY_MONTAGE_FN_PTR.store(world_sync.fn_play_montage_ptr, Ordering::Release);
+    FN_IDX_RECV_ANY.store(enemy_sync.fidx_recv_any, Ordering::Release);
+    FN_IDX_RECV_POINT.store(enemy_sync.fidx_recv_point, Ordering::Release);
+    FN_IDX_ON_DEATH.store(enemy_sync.fidx_on_death, Ordering::Release);
     unsafe { world_sync.preindex_montages(&addrs) };
     let now = Instant::now();
     let _ = STATE.set(Mutex::new(SyncState {
@@ -202,13 +208,36 @@ pub fn status_string() -> String {
 
 /// Fast ProcessEvent observer on the UE5 Game Thread.
 /// Lock-free FName comparison_index check (<2ns) for Koshmar's 5 world signal events.
-pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, _params: *mut c_void) {
+pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, params: *mut c_void) {
     if obj.is_null() || func.is_null() {
         return;
     }
 
     if HAS_SESSION.load(Ordering::Relaxed) && LOCAL_PAWN_PTR.load(Ordering::Relaxed) != 0 {
         let fidx = (*(func as *const UObject)).name_private.comparison_index;
+        if fidx != 0 {
+            // Lock-free enemy damage / death detection
+            let is_dmg = fidx == FN_IDX_RECV_ANY.load(Ordering::Relaxed)
+                || fidx == FN_IDX_RECV_POINT.load(Ordering::Relaxed);
+            let is_death = fidx == FN_IDX_ON_DEATH.load(Ordering::Relaxed);
+            if is_dmg || is_death {
+                if let Some(m) = STATE.get() {
+                    if let Ok(mut st) = m.try_lock() {
+                        if let Some(&id_hash) = st.enemy_sync.actor_to_hash.get(&(obj as usize)) {
+                            if is_death {
+                                st.out_enemy_damage.push((id_hash, 0.0, true));
+                            } else if !params.is_null() {
+                                let dmg = *(params as *const f32);
+                                if dmg > 0.0 && dmg < 1_000_000.0 {
+                                    st.out_enemy_damage.push((id_hash, dmg, false));
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
         let matched_name: Option<&'static str> = if fidx != 0 {
             if fidx == FN_IDX_SIGNAL_ON.load(Ordering::Relaxed) {
                 Some("SignalOn")
@@ -367,8 +396,25 @@ pub fn game_thread_tick() {
                 }
             }
 
-            // Enemy GUObjectArray scanning disabled to avoid GC pointer crashes & hitches.
-            let host_enemy_batch = Vec::new();
+            // Fast GC-safe enemy scan via UGameplayStatics::GetAllActorsOfClass every 500ms
+            if local_pawn_info.is_some()
+                && world != 0
+                && !current_map.contains("MainMenu")
+                && st.last_enemy_scan.elapsed().as_millis() >= 500
+            {
+                st.last_enemy_scan = Instant::now();
+                let addrs_ptr = &st.addrs as *const EngineAddresses;
+                st.enemy_sync.refresh_enemies_in_world(&*addrs_ptr, world);
+            }
+
+            let send_enemies = st.last_enemy_tick.elapsed().as_millis() >= 50;
+            let host_enemy_batch =
+                if send_enemies && st.session.as_ref().map_or(false, |s| s.is_host) {
+                    st.last_enemy_tick = Instant::now();
+                    st.enemy_sync.collect_host_batch()
+                } else {
+                    Vec::new()
+                };
 
             let Some(ref mut sess) = st.session else {
                 return;

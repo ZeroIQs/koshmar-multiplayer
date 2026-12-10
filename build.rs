@@ -1,0 +1,24 @@
+fn main() {
+    let exports = [
+        (1, "GetFileVersionInfoA"),
+        (2, "GetFileVersionInfoByHandle"),
+        (3, "GetFileVersionInfoExA"),
+        (4, "GetFileVersionInfoExW"),
+        (5, "GetFileVersionInfoSizeA"),
+        (6, "GetFileVersionInfoSizeExA"),
+        (7, "GetFileVersionInfoSizeExW"),
+        (8, "GetFileVersionInfoSizeW"),
+        (9, "GetFileVersionInfoW"),
+        (10, "VerFindFileA"),
+        (11, "VerFindFileW"),
+        (12, "VerInstallFileA"),
+        (13, "VerInstallFileW"),
+        (14, "VerLanguageNameA"),
+        (15, "VerLanguageNameW"),
+        (16, "VerQueryValueA"),
+        (17, "VerQueryValueW"),
+    ];
+    for (ord, name) in exports {
+        println!("cargo:rustc-cdylib-link-arg=/EXPORT:{},@{}", name, ord);
+    }
+}

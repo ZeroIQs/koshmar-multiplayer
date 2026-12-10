@@ -1,0 +1,527 @@
+use crate::log;
+use crate::net::NetSession;
+use crate::ue5::enemy_sync::EnemySyncApi;
+use crate::ue5::gameplay::{
+    get_current_world, get_local_player_pawn, get_world_name, read_actor_state, GameplayApi,
+};
+use crate::ue5::scanner::EngineAddresses;
+use crate::ue5::types::{is_readable, object_name, UObject};
+use crate::ue5::world_sync::WorldSyncApi;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+pub enum SyncCommand {
+    HostSteam,
+    HostUdp(u16),
+    JoinSteam(u64),
+    JoinUdp(String),
+    AcceptSteam(u64),
+    Disconnect,
+    TeleportToPeer,
+}
+
+struct SyncState {
+    addrs: EngineAddresses,
+    api: GameplayApi,
+    world_sync: WorldSyncApi,
+    enemy_sync: EnemySyncApi,
+    session: Option<NetSession>,
+    puppets: HashMap<u8, usize>,
+    last_puppet_pos: HashMap<u8, [f64; 3]>,
+    last_world: usize,
+    last_map_name: String,
+    last_net_tick: Instant,
+    last_interp_tick: Instant,
+    last_enemy_tick: Instant,
+    last_enemy_scan: Instant,
+    commands: VecDeque<SyncCommand>,
+    out_montages: Vec<(String, f32)>,
+    out_interactions: Vec<(String, String)>,
+    out_enemy_damage: Vec<(u32, f32, bool)>,
+}
+
+static STATE: OnceLock<Mutex<SyncState>> = OnceLock::new();
+static LOCAL_PAWN_PTR: AtomicUsize = AtomicUsize::new(0);
+static PLAY_MONTAGE_FN_PTR: AtomicUsize = AtomicUsize::new(0);
+static HAS_SESSION: AtomicBool = AtomicBool::new(false);
+
+pub fn init(
+    addrs: EngineAddresses,
+    api: GameplayApi,
+    world_sync: WorldSyncApi,
+    enemy_sync: EnemySyncApi,
+) {
+    PLAY_MONTAGE_FN_PTR.store(world_sync.fn_play_montage_ptr, Ordering::Release);
+    let now = Instant::now();
+    let _ = STATE.set(Mutex::new(SyncState {
+        addrs,
+        api,
+        world_sync,
+        enemy_sync,
+        session: None,
+        puppets: HashMap::new(),
+        last_puppet_pos: HashMap::new(),
+        last_world: 0,
+        last_map_name: String::new(),
+        last_net_tick: now,
+        last_interp_tick: now,
+        last_enemy_tick: now,
+        last_enemy_scan: now,
+        commands: VecDeque::new(),
+        out_montages: Vec::new(),
+        out_interactions: Vec::new(),
+        out_enemy_damage: Vec::new(),
+    }));
+}
+
+pub fn push_command(cmd: SyncCommand) {
+    if let Some(m) = STATE.get() {
+        if let Ok(mut st) = m.lock() {
+            st.commands.push_back(cmd);
+        }
+    }
+}
+
+pub fn prompt_tag() -> String {
+    let Some(m) = STATE.get() else {
+        return "LOADING".into();
+    };
+    let Ok(st) = m.try_lock() else {
+        return "BUSY".into();
+    };
+    match &st.session {
+        None => "OFFLINE".into(),
+        Some(sess) if sess.is_host => {
+            if sess.peers.is_empty() {
+                "HOST | waiting for friends".into()
+            } else {
+                format!("HOST | {} joined | {}ms", sess.peers.len(), sess.rtt_ms)
+            }
+        }
+        Some(sess) => {
+            if sess.local_peer_id == 0 {
+                "JOINING...".into()
+            } else {
+                format!("CONNECTED (Peer {}) | {}ms", sess.local_peer_id, sess.rtt_ms)
+            }
+        }
+    }
+}
+
+pub fn status_string() -> String {
+    let Some(m) = STATE.get() else {
+        return "Mod not initialized yet".into();
+    };
+    let Ok(st) = m.try_lock() else {
+        return "Busy (try again)".into();
+    };
+    let map = if st.last_map_name.is_empty() {
+        "Loading..."
+    } else {
+        &st.last_map_name
+    };
+    match &st.session {
+        None => format!(
+            "State: NOT HOSTING / NOT CONNECTED | Current Map: {}\n  -> Type 'host steam' to host, or 'join steam <FriendSteamID>' to join.",
+            map
+        ),
+        Some(sess) if sess.is_host => {
+            let tip = if map.contains("MainMenu") {
+                "Load into a level (Continue / New Game) so your friend can spawn with you."
+            } else if sess.peers.is_empty() {
+                "Waiting for your friend to run 'join steam <YourSteamID>'."
+            } else {
+                "In-game together! Press F5 (or type 'tp') to teleport to your friend."
+            };
+            format!(
+                "State: HOSTING | Friends Connected: {} | Ping: {}ms | Puppets Spawned: {} | Map: {}\n  -> {}",
+                sess.peers.len(),
+                sess.rtt_ms,
+                st.puppets.len(),
+                map,
+                tip
+            )
+        }
+        Some(sess) => {
+            let state = if sess.local_peer_id == 0 {
+                "CONNECTING TO HOST..."
+            } else {
+                "CONNECTED TO HOST"
+            };
+            let tip = if sess.local_peer_id == 0 {
+                "Make sure your friend typed 'host steam' and both of you launched via Steam."
+            } else if map.contains("MainMenu") {
+                "Waiting for Host to enter a level (you will auto-load with them)."
+            } else {
+                "In-game together! Press F5 (or type 'tp') to teleport right to your friend."
+            };
+            format!(
+                "State: {} (Peer {}) | Ping: {}ms | Puppets Spawned: {} | Map: {}\n  -> {}",
+                state,
+                sess.local_peer_id,
+                sess.rtt_ms,
+                st.puppets.len(),
+                map,
+                tip
+            )
+        }
+    }
+}
+
+/// Fast ProcessEvent observer on the UE5 Game Thread.
+pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, params: *mut c_void) {
+    if !HAS_SESSION.load(Ordering::Relaxed) || obj.is_null() || func.is_null() {
+        return;
+    }
+
+    let obj_addr = obj as usize;
+    let func_addr = func as usize;
+    let local_pawn = LOCAL_PAWN_PTR.load(Ordering::Relaxed);
+    let play_montage_fn = PLAY_MONTAGE_FN_PTR.load(Ordering::Relaxed);
+
+    // 1. Local player started an AnimMontage (attack / dodge / block / ability)
+    if play_montage_fn != 0 && func_addr == play_montage_fn && obj_addr == local_pawn && !params.is_null() {
+        if let Some(m) = STATE.get() {
+            if let Ok(mut st) = m.try_lock() {
+                if let Some(ref rf) = st.world_sync.fn_play_montage {
+                    let montage_ptr = rf
+                        .params
+                        .get("AnimMontage")
+                        .map(|&o| ((params as usize + o) as *const usize).read_unaligned())
+                        .unwrap_or(0);
+                    let rate = rf
+                        .params
+                        .get("InPlayRate")
+                        .map(|&o| ((params as usize + o) as *const f32).read_unaligned())
+                        .unwrap_or(1.0);
+                    if montage_ptr != 0 && is_readable(montage_ptr, 0x28) {
+                        let mname = object_name(st.addrs.gnames, montage_ptr as *const UObject);
+                        if !mname.is_empty() {
+                            st.out_montages.push((mname, rate));
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // 2. Shared world interaction & enemy damage/death
+    if let Some(m) = STATE.get() {
+        if let Ok(mut st) = m.try_lock() {
+            if let Some(ev) = st.enemy_sync.observe_event(obj_addr, func_addr, params) {
+                st.out_enemy_damage.push(ev);
+                return;
+            }
+            if let Some(fname) = st.world_sync.interaction_func_names.get(&func_addr).cloned() {
+                if obj_addr != local_pawn && !st.puppets.values().any(|&p| p == obj_addr) {
+                    let aname = object_name(st.addrs.gnames, obj as *const UObject);
+                    if !aname.is_empty() && !aname.starts_with("Default__") {
+                        log::info(&format!("Local shared interaction: {}.{}()", aname, fname));
+                        st.out_interactions.push((aname, fname));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Called from our ProcessEvent detour on the UE5 Game Thread.
+pub fn game_thread_tick() {
+    let Some(m) = STATE.get() else {
+        return;
+    };
+    let Ok(mut st) = m.try_lock() else {
+        return;
+    };
+
+    let do_interp = st.last_interp_tick.elapsed().as_millis() >= 4;
+    let do_net = st.last_net_tick.elapsed().as_millis() >= 16;
+    if !do_interp && !do_net {
+        return;
+    }
+    if do_interp {
+        st.last_interp_tick = Instant::now();
+    }
+    if do_net {
+        st.last_net_tick = Instant::now();
+    }
+
+    unsafe {
+        let world = get_current_world(&st.addrs);
+        if world != st.last_world {
+            st.puppets.clear();
+            st.last_puppet_pos.clear();
+            st.world_sync.montage_cache.clear();
+            st.enemy_sync.clear_world();
+            st.last_world = world;
+            st.last_map_name = get_world_name(&st.addrs, world);
+            log::info(&format!(
+                "World changed -> {:#x} ({})",
+                world, st.last_map_name
+            ));
+            if let Some(ref sess) = st.session {
+                if !st.last_map_name.is_empty() && !st.last_map_name.contains("MainMenu") {
+                    sess.notify_level_change(&st.last_map_name);
+                }
+            }
+        }
+
+        while let Some(cmd) = st.commands.pop_front() {
+            handle_command(&mut st, cmd);
+        }
+
+        // Zero overhead when playing solo (no active multiplayer session)
+        if st.session.is_none() {
+            return;
+        }
+
+        let current_map = st.last_map_name.clone();
+        let local_pawn_info = get_local_player_pawn(&st.addrs);
+        LOCAL_PAWN_PTR.store(local_pawn_info.map(|(p, _)| p).unwrap_or(0), Ordering::Relaxed);
+
+        let mut pending_level: Option<String> = None;
+        let mut recv_montages: Vec<(u8, String, f32)> = Vec::new();
+        let mut recv_interactions: Vec<(String, String)> = Vec::new();
+        let mut recv_enemy_batches = Vec::new();
+        let mut recv_enemy_damage = Vec::new();
+
+        if do_net {
+            let local_state = local_pawn_info.and_then(|(pawn, _)| {
+                let (pos, rot, vel) = read_actor_state(pawn)?;
+                let mode = st.api.read_actor_movement_mode(pawn);
+                Some((pos, rot, vel, mode))
+            });
+
+            let out_m = std::mem::take(&mut st.out_montages);
+            let out_i = std::mem::take(&mut st.out_interactions);
+            let out_ed = std::mem::take(&mut st.out_enemy_damage);
+
+            // Refresh tracked enemies every 4s ONLY when actively in-game (never during loading screens)
+            if local_pawn_info.is_some()
+                && world != 0
+                && !current_map.contains("MainMenu")
+                && st.last_enemy_scan.elapsed().as_millis() >= 4000
+            {
+                st.last_enemy_scan = Instant::now();
+                let addrs_ptr = &st.addrs as *const EngineAddresses;
+                st.enemy_sync.refresh_enemies(&*addrs_ptr);
+            }
+
+            let send_enemies = st.last_enemy_tick.elapsed().as_millis() >= 50;
+            let host_enemy_batch = if send_enemies && st.session.as_ref().map_or(false, |s| s.is_host) {
+                st.last_enemy_tick = Instant::now();
+                st.enemy_sync.collect_host_batch()
+            } else {
+                Vec::new()
+            };
+
+            let Some(ref mut sess) = st.session else {
+                return;
+            };
+
+            sess.poll(&current_map);
+
+            for (mname, rate) in out_m {
+                sess.send_play_montage(&mname, rate);
+            }
+            for (aname, fname) in out_i {
+                sess.send_world_interaction(&aname, &fname);
+            }
+            for (h, dmg, killed) in out_ed {
+                sess.send_enemy_damage(h, dmg, killed);
+            }
+            if !host_enemy_batch.is_empty() {
+                sess.send_enemy_batch(host_enemy_batch);
+            }
+
+            if let Some((pos, rot, vel, mode)) = local_state {
+                sess.send_local_snapshot(pos, rot, vel, mode as u16);
+            } else {
+                sess.send_local_snapshot([0.0; 3], [0.0; 3], [0.0; 3], 1);
+            }
+
+            pending_level = sess.pending_level_change.take();
+            recv_montages = std::mem::take(&mut sess.pending_montages);
+            recv_interactions = std::mem::take(&mut sess.pending_interactions);
+            recv_enemy_batches = std::mem::take(&mut sess.pending_enemy_batches);
+            recv_enemy_damage = std::mem::take(&mut sess.pending_enemy_damage);
+        }
+
+        // 1. Auto-follow Host map transitions (even straight out of MainMenu!)
+        if let Some(target_map) = pending_level {
+            if !target_map.is_empty()
+                && !target_map.contains("MainMenu")
+                && target_map != current_map
+                && world != 0
+            {
+                st.world_sync.open_level(world, &target_map);
+                return;
+            }
+        }
+
+        let Some((local_pawn, local_class)) = local_pawn_info else {
+            return;
+        };
+        if world == 0 || current_map.contains("MainMenu") {
+            return;
+        }
+
+        // 2. Replay remote attack / dodge / ability montages
+        for (peer_id, mname, rate) in recv_montages {
+            if let Some(&puppet) = st.puppets.get(&peer_id) {
+                let addrs_ptr = &st.addrs as *const EngineAddresses;
+                st.world_sync
+                    .play_montage_by_name(&*addrs_ptr, puppet, &mname, rate);
+            }
+        }
+
+        // 3. Replay shared world interactions (doors, locks, chests, pickups)
+        for (aname, fname) in recv_interactions {
+            st.world_sync
+                .replay_interaction(&st.addrs, &aname, &fname, local_pawn);
+        }
+
+        // 3b. Apply synced enemy positions (client) & shared enemy damage/kills (both)
+        for batch in recv_enemy_batches {
+            let api_ptr = &st.api as *const GameplayApi;
+            st.enemy_sync.apply_host_batch(&*api_ptr, &batch);
+        }
+        for (id_hash, dmg, killed) in recv_enemy_damage {
+            let api_ptr = &st.api as *const GameplayApi;
+            st.enemy_sync
+                .apply_remote_damage(&*api_ptr, id_hash, dmg, killed, local_pawn);
+        }
+
+        // 4. Smooth per-frame puppet interpolation
+        let Some(ref sess) = st.session else {
+            return;
+        };
+        let now_ms = sess.now_ms();
+        let mut updates: Vec<(u8, [f64; 3], [f64; 3], [f64; 3], u8)> = Vec::new();
+        for (&peer_id, peer) in &sess.peers {
+            if now_ms.saturating_sub(peer.last_seen_ms) > 10_000 {
+                continue;
+            }
+            if let Some((pos, rot, vel, flags)) = peer.interp.sample(now_ms) {
+                if pos != [0.0, 0.0, 0.0] {
+                    updates.push((peer_id, pos, rot, vel, (flags & 0xFF) as u8));
+                }
+            }
+        }
+
+        for (peer_id, pos, rot, vel, mode) in updates {
+            let (puppet, is_new) = if let Some(&actor) = st.puppets.get(&peer_id) {
+                (actor, false)
+            } else if let Some(spawned) = st.api.spawn_actor_of_class(world, local_class, pos, rot) {
+                st.puppets.insert(peer_id, spawned);
+                crate::ui::notify(&format!(
+                    "Player {} spawned in your world! Press F5 (or type 'tp') to teleport to them.",
+                    peer_id
+                ));
+                (spawned, true)
+            } else {
+                continue;
+            };
+
+            let dist_sq = st
+                .last_puppet_pos
+                .get(&peer_id)
+                .map(|p| (pos[0] - p[0]).powi(2) + (pos[1] - p[1]).powi(2) + (pos[2] - p[2]).powi(2))
+                .unwrap_or(f64::MAX);
+            st.last_puppet_pos.insert(peer_id, pos);
+
+            let teleport = is_new || dist_sq > 90_000.0;
+            st.api
+                .set_actor_transform_and_vel(puppet, pos, rot, vel, mode, teleport);
+        }
+    }
+}
+
+unsafe fn handle_command(st: &mut SyncState, cmd: SyncCommand) {
+    match cmd {
+        SyncCommand::HostSteam => {
+            cleanup_puppets(st);
+            match NetSession::host_steam(0) {
+                Ok(s) => {
+                    st.session = Some(s);
+                    HAS_SESSION.store(true, Ordering::Release);
+                }
+                Err(e) => log::warn(&format!("HostSteam failed: {}", e)),
+            }
+        }
+        SyncCommand::HostUdp(port) => {
+            cleanup_puppets(st);
+            match NetSession::host_udp(port) {
+                Ok(s) => {
+                    st.session = Some(s);
+                    HAS_SESSION.store(true, Ordering::Release);
+                }
+                Err(e) => log::warn(&format!("HostUdp failed: {}", e)),
+            }
+        }
+        SyncCommand::JoinSteam(steam_id) => {
+            cleanup_puppets(st);
+            match NetSession::join_steam(steam_id, 0) {
+                Ok(s) => {
+                    st.session = Some(s);
+                    HAS_SESSION.store(true, Ordering::Release);
+                }
+                Err(e) => log::warn(&format!("JoinSteam failed: {}", e)),
+            }
+        }
+        SyncCommand::JoinUdp(target) => {
+            cleanup_puppets(st);
+            match NetSession::join_udp(&target) {
+                Ok(s) => {
+                    st.session = Some(s);
+                    HAS_SESSION.store(true, Ordering::Release);
+                }
+                Err(e) => log::warn(&format!("JoinUdp failed: {}", e)),
+            }
+        }
+        SyncCommand::AcceptSteam(steam_id) => {
+            if let Some(ref sess) = st.session {
+                if let crate::net::Transport::Steam(ref s) = sess.transport {
+                    s.accept_peer_steam_id(steam_id);
+                }
+            }
+        }
+        SyncCommand::Disconnect => {
+            cleanup_puppets(st);
+            st.session = None;
+            HAS_SESSION.store(false, Ordering::Release);
+            log::info("Disconnected from multiplayer session");
+        }
+        SyncCommand::TeleportToPeer => {
+            if let (Some((local_pawn, _)), Some(ref sess)) =
+                (get_local_player_pawn(&st.addrs), &st.session)
+            {
+                let now_ms = sess.now_ms();
+                if let Some(peer) = sess.peers.values().next() {
+                    if let Some((pos, rot, _, _)) = peer.interp.sample(now_ms) {
+                        st.api.set_actor_transform_and_vel(
+                            local_pawn,
+                            [pos[0], pos[1], pos[2] + 50.0],
+                            rot,
+                            [0.0; 3],
+                            1,
+                            true,
+                        );
+                        log::info(&format!("Teleported to peer at {:?}", pos));
+                    }
+                }
+            }
+        }
+    }
+}
+
+unsafe fn cleanup_puppets(st: &mut SyncState) {
+    for (_, actor) in st.puppets.drain() {
+        st.api.destroy_actor(actor);
+    }
+    st.last_puppet_pos.clear();
+}

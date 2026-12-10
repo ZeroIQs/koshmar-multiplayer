@@ -1,0 +1,29 @@
+[package]
+name = "koshmar_mp"
+version = "0.3.0"
+edition = "2021"
+authors = ["Amir Ali <https://zeroiq.site>"]
+description = "Online co-op multiplayer mod for Koshmar: The Last Reverie (UE5.8)"
+homepage = "https://zeroiq.site"
+license = "MIT"
+
+[lib]
+name = "version"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = "symbols"
+panic = "abort"

@@ -253,6 +253,14 @@ fn open_console_once() {
                     thread::sleep(Duration::from_millis(60));
                     println!("\n[OFFLINE] Disconnected from multiplayer session.\n");
                 }
+                ["trace", "on"] => {
+                    sync::set_trace(true);
+                    println!("Trace ON: interact with the elevator/door, then type 'trace off' and check koshmar_mp.log");
+                }
+                ["trace", "off"] => {
+                    sync::set_trace(false);
+                    println!("Trace OFF.");
+                }
                 ["help"] | ["?"] => {
                     println!();
                     print_help();

@@ -16,6 +16,8 @@ struct FString {
     max: i32,
 }
 
+const OFF_CHAR_MESH: usize = 0x0328;
+
 pub struct WorldSyncApi {
     pub gameplay_statics_cdo: *mut c_void,
     pub kismet_string_cdo: *mut c_void,
@@ -23,6 +25,9 @@ pub struct WorldSyncApi {
     pub fn_str_to_name: Option<ReflectedFunction>,
     pub fn_play_montage: Option<ReflectedFunction>,
     pub fn_play_montage_ptr: usize,
+    pub fn_get_anim_instance: Option<ReflectedFunction>,
+    pub fn_get_active_montage: Option<ReflectedFunction>,
+    pub fn_montage_play: Option<ReflectedFunction>,
     pub montage_cache: HashMap<String, usize>,
     pub interaction_funcs: HashSet<usize>,
     pub interaction_func_names: HashMap<usize, String>,
@@ -36,7 +41,11 @@ fn is_syncable_interaction_name(name: &str) -> bool {
         name,
         "Interact"
             | "OnInteract"
+            | "BP_Interact"
             | "StartInteraction"
+            | "OnInteractionStarted"
+            | "ExecuteInteraction"
+            | "PerformInteraction"
             | "TriggerInteraction"
             | "Unlock"
             | "OnUnlock"
@@ -51,6 +60,10 @@ fn is_syncable_interaction_name(name: &str) -> bool {
             | "OnActivate"
             | "Toggle"
             | "PullLever"
+            | "UseElevator"
+            | "StartElevator"
+            | "MoveElevator"
+            | "ActivateElevator"
     )
 }
 
@@ -63,6 +76,9 @@ impl WorldSyncApi {
             fn_str_to_name: None,
             fn_play_montage: None,
             fn_play_montage_ptr: 0,
+            fn_get_anim_instance: None,
+            fn_get_active_montage: None,
+            fn_montage_play: None,
             montage_cache: HashMap::new(),
             interaction_funcs: HashSet::new(),
             interaction_func_names: HashMap::new(),
@@ -96,6 +112,24 @@ impl WorldSyncApi {
                         api.fn_play_montage = Some(reflect_function(addrs.gnames, obj as usize));
                     }
                 }
+                "GetAnimInstance" => {
+                    let full = object_full_name(addrs.gnames, obj);
+                    if full.contains("SkeletalMeshComponent.") {
+                        api.fn_get_anim_instance = Some(reflect_function(addrs.gnames, obj as usize));
+                    }
+                }
+                "GetCurrentActiveMontage" => {
+                    let full = object_full_name(addrs.gnames, obj);
+                    if full.contains("AnimInstance.") {
+                        api.fn_get_active_montage = Some(reflect_function(addrs.gnames, obj as usize));
+                    }
+                }
+                "Montage_Play" => {
+                    let full = object_full_name(addrs.gnames, obj);
+                    if full.contains("AnimInstance.") {
+                        api.fn_montage_play = Some(reflect_function(addrs.gnames, obj as usize));
+                    }
+                }
                 _ => {
                     if is_syncable_interaction_name(&name) {
                         let cls = crate::ue5::types::object_class_name(addrs.gnames, obj);
@@ -113,13 +147,57 @@ impl WorldSyncApi {
         });
 
         log::info(&format!(
-            "WorldSyncApi resolved: OpenLevel={} StrToName={} PlayMontage={:#x} InteractionFuncs={}",
+            "WorldSyncApi resolved: OpenLevel={} StrToName={} GetAnimInst={} GetActiveMontage={} MontagePlay={} InteractionFuncs={}",
             api.fn_open_level.is_some(),
             api.fn_str_to_name.is_some(),
-            api.fn_play_montage_ptr,
+            api.fn_get_anim_instance.is_some(),
+            api.fn_get_active_montage.is_some(),
+            api.fn_montage_play.is_some(),
             api.interaction_funcs.len(),
         ));
         api
+    }
+
+    pub unsafe fn get_actor_anim_instance(&self, actor: usize) -> Option<usize> {
+        if actor == 0 || !is_readable(actor + OFF_CHAR_MESH, 8) {
+            return None;
+        }
+        let mesh = read_ptr(actor + OFF_CHAR_MESH)?;
+        if mesh == 0 || !is_readable(mesh, 0x200) {
+            return None;
+        }
+        let f = self.fn_get_anim_instance.as_ref()?;
+        let mut buf = vec![0u8; f.params_size + 16];
+        process_event::set_replaying(true);
+        process_event::call_original(mesh as *mut c_void, f.ptr, buf.as_mut_ptr() as *mut c_void);
+        process_event::set_replaying(false);
+        let ret_off = *f.params.get("ReturnValue")?;
+        let anim_inst = (buf.as_ptr().add(ret_off) as *const usize).read_unaligned();
+        if anim_inst == 0 || !is_readable(anim_inst, 0x28) {
+            None
+        } else {
+            Some(anim_inst)
+        }
+    }
+
+    pub unsafe fn get_active_montage(&self, addrs: &EngineAddresses, actor: usize) -> Option<(usize, String)> {
+        let anim_inst = self.get_actor_anim_instance(actor)?;
+        let f = self.fn_get_active_montage.as_ref()?;
+        let mut buf = vec![0u8; f.params_size + 16];
+        process_event::set_replaying(true);
+        process_event::call_original(anim_inst as *mut c_void, f.ptr, buf.as_mut_ptr() as *mut c_void);
+        process_event::set_replaying(false);
+        let ret_off = *f.params.get("ReturnValue")?;
+        let montage = (buf.as_ptr().add(ret_off) as *const usize).read_unaligned();
+        if montage == 0 || !is_readable(montage, 0x28) {
+            return None;
+        }
+        let name = object_name(addrs.gnames, montage as *const UObject);
+        if name.is_empty() {
+            None
+        } else {
+            Some((montage, name))
+        }
     }
 
     pub unsafe fn refresh_interaction_funcs(&mut self, addrs: &EngineAddresses) {
@@ -205,9 +283,6 @@ impl WorldSyncApi {
         montage_name: &str,
         play_rate: f32,
     ) {
-        let Some(ref f) = self.fn_play_montage else {
-            return;
-        };
         if actor == 0 || !is_readable(actor, 0x200) || montage_name.is_empty() {
             return;
         }
@@ -232,6 +307,30 @@ impl WorldSyncApi {
             return;
         }
 
+        // Prefer UAnimInstance::Montage_Play (works even when CharacterMovement tick is disabled)
+        if let (Some(anim_inst), Some(ref f_mp)) =
+            (self.get_actor_anim_instance(actor), &self.fn_montage_play)
+        {
+            let mut buf = vec![0u8; f_mp.params_size + 32];
+            let base = buf.as_mut_ptr();
+            if let Some(&o) = f_mp.params.get("MontageToPlay") {
+                (base.add(o) as *mut usize).write_unaligned(montage_ptr);
+            }
+            if let Some(&o) = f_mp.params.get("InPlayRate") {
+                (base.add(o) as *mut f32).write_unaligned(if play_rate > 0.01 { play_rate } else { 1.0 });
+            }
+            if let Some(&o) = f_mp.params.get("bStopAllMontages") {
+                *base.add(o) = 1u8;
+            }
+            process_event::set_replaying(true);
+            process_event::call_original(anim_inst as *mut c_void, f_mp.ptr, base as *mut c_void);
+            process_event::set_replaying(false);
+            return;
+        }
+
+        let Some(ref f) = self.fn_play_montage else {
+            return;
+        };
         let mut buf = vec![0u8; f.params_size + 32];
         let base = buf.as_mut_ptr();
         if let Some(&o) = f.params.get("AnimMontage") {

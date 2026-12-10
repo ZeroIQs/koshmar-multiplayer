@@ -37,6 +37,8 @@ struct SyncState {
     last_interp_tick: Instant,
     last_enemy_tick: Instant,
     last_enemy_scan: Instant,
+    last_montage_poll: Instant,
+    last_local_montage: usize,
     commands: VecDeque<SyncCommand>,
     out_montages: Vec<(String, f32)>,
     out_interactions: Vec<(String, String)>,
@@ -47,6 +49,12 @@ static STATE: OnceLock<Mutex<SyncState>> = OnceLock::new();
 static LOCAL_PAWN_PTR: AtomicUsize = AtomicUsize::new(0);
 static PLAY_MONTAGE_FN_PTR: AtomicUsize = AtomicUsize::new(0);
 static HAS_SESSION: AtomicBool = AtomicBool::new(false);
+static TRACE_EVENTS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_trace(enabled: bool) {
+    TRACE_EVENTS.store(enabled, Ordering::SeqCst);
+    log::info(&format!("Interaction trace mode: {}", enabled));
+}
 
 pub fn init(
     addrs: EngineAddresses,
@@ -70,6 +78,8 @@ pub fn init(
         last_interp_tick: now,
         last_enemy_tick: now,
         last_enemy_scan: now,
+        last_montage_poll: now,
+        last_local_montage: 0,
         commands: VecDeque::new(),
         out_montages: Vec::new(),
         out_interactions: Vec::new(),
@@ -173,7 +183,8 @@ pub fn status_string() -> String {
 
 /// Fast ProcessEvent observer on the UE5 Game Thread.
 pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, params: *mut c_void) {
-    if !HAS_SESSION.load(Ordering::Relaxed) || obj.is_null() || func.is_null() {
+    let tracing = TRACE_EVENTS.load(Ordering::Relaxed);
+    if (!HAS_SESSION.load(Ordering::Relaxed) && !tracing) || obj.is_null() || func.is_null() {
         return;
     }
 
@@ -181,6 +192,30 @@ pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, params: *mut
     let func_addr = func as usize;
     let local_pawn = LOCAL_PAWN_PTR.load(Ordering::Relaxed);
     let play_montage_fn = PLAY_MONTAGE_FN_PTR.load(Ordering::Relaxed);
+
+    if tracing {
+        if let Some(m) = STATE.get() {
+            if let Ok(st) = m.try_lock() {
+                let fname = object_name(st.addrs.gnames, func as *const UObject);
+                let noisy = fname.contains("Tick")
+                    || fname.contains("Update")
+                    || fname.contains("Anim")
+                    || fname.contains("Paint")
+                    || fname.contains("Mouse")
+                    || fname.contains("Focus")
+                    || fname.contains("Hover")
+                    || fname.contains("Camera")
+                    || fname.contains("Evaluate")
+                    || fname.starts_with("Get");
+                if !noisy && !fname.is_empty() {
+                    let aname = object_name(st.addrs.gnames, obj as *const UObject);
+                    if !aname.contains("Widget") && !aname.contains("HUD") {
+                        log::info(&format!("[TRACE] {}.{}()", aname, fname));
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Local player started an AnimMontage (attack / dodge / block / ability)
     if play_montage_fn != 0 && func_addr == play_montage_fn && obj_addr == local_pawn && !params.is_null() {
@@ -300,6 +335,25 @@ pub fn game_thread_tick() {
             let out_i = std::mem::take(&mut st.out_interactions);
             let out_ed = std::mem::take(&mut st.out_enemy_damage);
 
+            // Poll UAnimInstance::GetCurrentActiveMontage every 50ms to catch 100% of GAS/C++/BP actions!
+            let mut polled_montage: Option<String> = None;
+            if let Some((pawn, _)) = local_pawn_info {
+                if !current_map.contains("MainMenu") && st.last_montage_poll.elapsed().as_millis() >= 50 {
+                    st.last_montage_poll = Instant::now();
+                    let active = st.world_sync.get_active_montage(&st.addrs, pawn);
+                    match active {
+                        Some((mptr, mname)) if mptr != st.last_local_montage => {
+                            st.last_local_montage = mptr;
+                            polled_montage = Some(mname);
+                        }
+                        None => {
+                            st.last_local_montage = 0;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
             // Refresh tracked enemies every 4s ONLY when actively in-game (never during loading screens)
             if local_pawn_info.is_some()
                 && world != 0
@@ -327,6 +381,9 @@ pub fn game_thread_tick() {
 
             for (mname, rate) in out_m {
                 sess.send_play_montage(&mname, rate);
+            }
+            if let Some(mname) = polled_montage {
+                sess.send_play_montage(&mname, 1.0);
             }
             for (aname, fname) in out_i {
                 sess.send_world_interaction(&aname, &fname);

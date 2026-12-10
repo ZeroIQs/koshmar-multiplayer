@@ -286,12 +286,23 @@ impl WorldSyncApi {
         if actor == 0 || !is_readable(actor, 0x200) || montage_name.is_empty() {
             return;
         }
-        let montage_ptr = if let Some(&p) = self.montage_cache.get(montage_name) {
-            p
-        } else {
+        // Re-verify cached AnimMontage pointer in case GC moved or freed it
+        let mut montage_ptr = self.montage_cache.get(montage_name).copied().unwrap_or(0);
+        if montage_ptr != 0 {
+            let valid = is_readable(montage_ptr, 0x28)
+                && object_name(addrs.gnames, montage_ptr as *const UObject) == montage_name;
+            if !valid {
+                self.montage_cache.remove(montage_name);
+                montage_ptr = 0;
+            }
+        }
+        if montage_ptr == 0 {
             let mut found = 0usize;
             for_each_object(addrs, |_, obj| {
-                if found == 0 && object_name(addrs.gnames, obj) == montage_name {
+                if found == 0
+                    && is_readable(obj as usize, 0x28)
+                    && object_name(addrs.gnames, obj) == montage_name
+                {
                     let cls = crate::ue5::types::object_class_name(addrs.gnames, obj);
                     if cls == "AnimMontage" {
                         found = obj as usize;
@@ -300,9 +311,9 @@ impl WorldSyncApi {
             });
             if found != 0 {
                 self.montage_cache.insert(montage_name.to_string(), found);
+                montage_ptr = found;
             }
-            found
-        };
+        }
         if montage_ptr == 0 || !is_readable(montage_ptr, 0x28) {
             return;
         }

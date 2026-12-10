@@ -182,82 +182,29 @@ pub fn status_string() -> String {
 }
 
 /// Fast ProcessEvent observer on the UE5 Game Thread.
-pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, params: *mut c_void) {
-    let tracing = TRACE_EVENTS.load(Ordering::Relaxed);
-    if (!HAS_SESSION.load(Ordering::Relaxed) && !tracing) || obj.is_null() || func.is_null() {
+/// Zero mutex locks during normal play so FPS stays at 100% vanilla speed.
+pub unsafe fn on_process_event(obj: *mut c_void, func: *mut c_void, _params: *mut c_void) {
+    if !TRACE_EVENTS.load(Ordering::Relaxed) || obj.is_null() || func.is_null() {
         return;
     }
 
-    let obj_addr = obj as usize;
-    let func_addr = func as usize;
-    let local_pawn = LOCAL_PAWN_PTR.load(Ordering::Relaxed);
-    let play_montage_fn = PLAY_MONTAGE_FN_PTR.load(Ordering::Relaxed);
-
-    if tracing {
-        if let Some(m) = STATE.get() {
-            if let Ok(st) = m.try_lock() {
-                let fname = object_name(st.addrs.gnames, func as *const UObject);
-                let noisy = fname.contains("Tick")
-                    || fname.contains("Update")
-                    || fname.contains("Anim")
-                    || fname.contains("Paint")
-                    || fname.contains("Mouse")
-                    || fname.contains("Focus")
-                    || fname.contains("Hover")
-                    || fname.contains("Camera")
-                    || fname.contains("Evaluate")
-                    || fname.starts_with("Get");
-                if !noisy && !fname.is_empty() {
-                    let aname = object_name(st.addrs.gnames, obj as *const UObject);
-                    if !aname.contains("Widget") && !aname.contains("HUD") {
-                        log::info(&format!("[TRACE] {}.{}()", aname, fname));
-                    }
-                }
-            }
-        }
-    }
-
-    // 1. Local player started an AnimMontage (attack / dodge / block / ability)
-    if play_montage_fn != 0 && func_addr == play_montage_fn && obj_addr == local_pawn && !params.is_null() {
-        if let Some(m) = STATE.get() {
-            if let Ok(mut st) = m.try_lock() {
-                if let Some(ref rf) = st.world_sync.fn_play_montage {
-                    let montage_ptr = rf
-                        .params
-                        .get("AnimMontage")
-                        .map(|&o| ((params as usize + o) as *const usize).read_unaligned())
-                        .unwrap_or(0);
-                    let rate = rf
-                        .params
-                        .get("InPlayRate")
-                        .map(|&o| ((params as usize + o) as *const f32).read_unaligned())
-                        .unwrap_or(1.0);
-                    if montage_ptr != 0 && is_readable(montage_ptr, 0x28) {
-                        let mname = object_name(st.addrs.gnames, montage_ptr as *const UObject);
-                        if !mname.is_empty() {
-                            st.out_montages.push((mname, rate));
-                        }
-                    }
-                }
-            }
-        }
-        return;
-    }
-
-    // 2. Shared world interaction & enemy damage/death
     if let Some(m) = STATE.get() {
-        if let Ok(mut st) = m.try_lock() {
-            if let Some(ev) = st.enemy_sync.observe_event(obj_addr, func_addr, params) {
-                st.out_enemy_damage.push(ev);
-                return;
-            }
-            if let Some(fname) = st.world_sync.interaction_func_names.get(&func_addr).cloned() {
-                if obj_addr != local_pawn && !st.puppets.values().any(|&p| p == obj_addr) {
-                    let aname = object_name(st.addrs.gnames, obj as *const UObject);
-                    if !aname.is_empty() && !aname.starts_with("Default__") {
-                        log::info(&format!("Local shared interaction: {}.{}()", aname, fname));
-                        st.out_interactions.push((aname, fname));
-                    }
+        if let Ok(st) = m.try_lock() {
+            let fname = object_name(st.addrs.gnames, func as *const UObject);
+            let noisy = fname.contains("Tick")
+                || fname.contains("Update")
+                || fname.contains("Anim")
+                || fname.contains("Paint")
+                || fname.contains("Mouse")
+                || fname.contains("Focus")
+                || fname.contains("Hover")
+                || fname.contains("Camera")
+                || fname.contains("Evaluate")
+                || fname.starts_with("Get");
+            if !noisy && !fname.is_empty() {
+                let aname = object_name(st.addrs.gnames, obj as *const UObject);
+                if !aname.contains("Widget") && !aname.contains("HUD") {
+                    log::info(&format!("[TRACE] {}.{}()", aname, fname));
                 }
             }
         }
@@ -273,7 +220,7 @@ pub fn game_thread_tick() {
         return;
     };
 
-    let do_interp = st.last_interp_tick.elapsed().as_millis() >= 4;
+    let do_interp = st.last_interp_tick.elapsed().as_millis() >= 8;
     let do_net = st.last_net_tick.elapsed().as_millis() >= 16;
     if !do_interp && !do_net {
         return;
@@ -354,24 +301,8 @@ pub fn game_thread_tick() {
                 }
             }
 
-            // Refresh tracked enemies every 4s ONLY when actively in-game (never during loading screens)
-            if local_pawn_info.is_some()
-                && world != 0
-                && !current_map.contains("MainMenu")
-                && st.last_enemy_scan.elapsed().as_millis() >= 4000
-            {
-                st.last_enemy_scan = Instant::now();
-                let addrs_ptr = &st.addrs as *const EngineAddresses;
-                st.enemy_sync.refresh_enemies(&*addrs_ptr);
-            }
-
-            let send_enemies = st.last_enemy_tick.elapsed().as_millis() >= 50;
-            let host_enemy_batch = if send_enemies && st.session.as_ref().map_or(false, |s| s.is_host) {
-                st.last_enemy_tick = Instant::now();
-                st.enemy_sync.collect_host_batch()
-            } else {
-                Vec::new()
-            };
+            // Enemy GUObjectArray scanning disabled to avoid GC pointer crashes & hitches.
+            let host_enemy_batch = Vec::new();
 
             let Some(ref mut sess) = st.session else {
                 return;
